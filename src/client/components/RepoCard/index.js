@@ -14,8 +14,10 @@ import { getRepoCollapse, setRepoCollapse } from '../../repoCollapse.js'
 import { useMultiSelect } from '../../hooks/useMultiSelect.js'
 import { ConfirmModal } from '../modals.js'
 import { GitGraphView } from '../GitGraphView.js'
+import { AnimatedMenu } from '../MotionShells.js'
 import { CommitArea } from './CommitArea.js'
 import { PushFailModal } from './PushFailModal.js'
+import { MOTION_EASE, RM_DURATION, prefersReducedMotion, safeAnimate } from '../../lib/motion.js'
 function RepoCard({ repo, sessionId, onOpenDiff, diffSel, onCloseDiff }) {
   const [status, setStatus] = React.useState({ loading: true, data: null, error: '' })
   const [isCollapsed, setCollapsed] = React.useState(() => getRepoCollapse(repo.path).collapsed)
@@ -299,6 +301,99 @@ function RepoCard({ repo, sessionId, onOpenDiff, diffSel, onCloseDiff }) {
     else askDiscard([path], group)
   }
 
+  // ===== #1 文件暂存/取消暂存跨组 FLIP 重排（相对卡片顶测绘，滚动免疫） =====
+  const cardRef = React.useRef(null)
+  const flipStateRef = React.useRef({ byRowKey: new Map(), byPath: new Map(), pathCounts: new Map(), ready: false })
+  const statusFp = React.useMemo(() => {
+    if (!data) return ''
+    const pack = (arr) => (arr || []).map((f) => f.path).join('\u0000')
+    return [pack(data.conflicted), pack(data.staged), pack(data.unstaged), pack(data.untracked),
+      groupsOpen.conflicted ? 1 : 0, groupsOpen.staged ? 1 : 0, groupsOpen.unstaged ? 1 : 0, groupsOpen.untracked ? 1 : 0,
+      isCollapsed ? 1 : 0, historyOpen ? 1 : 0].join('\u001f')
+  }, [data, groupsOpen, isCollapsed, historyOpen])
+
+  React.useLayoutEffect(() => {
+    const card = cardRef.current
+    if (!card || typeof card.querySelectorAll !== 'function') return
+    const cardTop = card.getBoundingClientRect().top
+    const prev = flipStateRef.current
+    const nodes = card.querySelectorAll('[data-flip-row], [data-flip-sec]')
+    const nextByRowKey = new Map()
+    const nextByPath = new Map()
+    const nextPathCounts = new Map()
+    const items = []
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i]
+      const relTop = el.getBoundingClientRect().top - cardTop
+      const rk = el.getAttribute('data-flip-row')
+      const fp = el.getAttribute('data-flip-path')
+      const sk = el.getAttribute('data-flip-sec')
+      if (rk) {
+        nextByRowKey.set(rk, relTop)
+        if (fp) {
+          nextPathCounts.set(fp, (nextPathCounts.get(fp) || 0) + 1)
+          if (!nextByPath.has(fp)) nextByPath.set(fp, { relTop, rk })
+        }
+        items.push({ el, rk, fp, relTop })
+      } else if (sk) {
+        nextByRowKey.set(sk, relTop)
+        items.push({ el, sk, relTop })
+      }
+    }
+    if (prev.ready && !isCollapsed) {
+      const rm = prefersReducedMotion()
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i]
+        if (it.sk) {
+          const prevTop = prev.byRowKey.get(it.sk)
+          if (prevTop == null) {
+            safeAnimate(it.el, rm
+              ? [{ opacity: 0 }, { opacity: 1 }]
+              : [{ opacity: 0, offset: 0 }, { opacity: 0, offset: 0.42 }, { opacity: 1, offset: 1 }],
+            { duration: rm ? RM_DURATION : 260, easing: rm ? 'ease' : MOTION_EASE })
+          } else if (!rm) {
+            const dy = prevTop - it.relTop
+            if (Math.abs(dy) >= 0.5) {
+              safeAnimate(it.el, [
+                { transform: 'translate3d(0, ' + dy.toFixed(1) + 'px, 0)' },
+                { transform: 'translate3d(0, 0, 0)' }
+              ], { duration: 260, easing: MOTION_EASE })
+            }
+          }
+          continue
+        }
+        let prevTop = prev.byRowKey.get(it.rk)
+        let movedAcrossGroup = false
+        // 同一路径仅出现在单一分组且跨组移动（如 Changes → Staged）时按 path 衔接飞行轨迹
+        if (prevTop == null && it.fp && prev.pathCounts.get(it.fp) === 1 && nextPathCounts.get(it.fp) === 1) {
+          const pInfo = prev.byPath.get(it.fp)
+          if (pInfo && pInfo.rk !== it.rk) {
+            prevTop = pInfo.relTop
+            movedAcrossGroup = true
+          }
+        }
+        if (prevTop == null) continue
+        const dy = prevTop - it.relTop
+        if (Math.abs(dy) < 0.5) continue
+        if (rm) {
+          if (movedAcrossGroup) safeAnimate(it.el, [{ opacity: 0.25 }, { opacity: 1 }], { duration: RM_DURATION, easing: 'ease' })
+          continue
+        }
+        if (movedAcrossGroup) it.el.classList.add('gp-flip-flying')
+        const anim = safeAnimate(it.el, [
+          { transform: 'translate3d(0, ' + dy.toFixed(1) + 'px, 0)' },
+          { transform: 'translate3d(0, 0, 0)' }
+        ], { duration: 280, easing: MOTION_EASE })
+        if (movedAcrossGroup) {
+          const clearCls = () => { it.el.classList.remove('gp-flip-flying') }
+          if (anim) { anim.onfinish = clearCls; anim.oncancel = clearCls }
+          else clearCls()
+        }
+      }
+    }
+    flipStateRef.current = { byRowKey: nextByRowKey, byPath: nextByPath, pathCounts: nextPathCounts, ready: !isCollapsed && !!data }
+  }, [statusFp, isCollapsed, data])
+
   const renderGroup = (group, list) => {
     list = list || []
     // 「更改」为空时仍保留标题行（占位提示）；其余分组（含冲突组）为空时整组隐藏
@@ -313,8 +408,9 @@ function RepoCard({ repo, sessionId, onOpenDiff, diffSel, onCloseDiff }) {
     const isConflicted = group === 'conflicted'
     const hasItems = list.length > 0
     return React.createElement('div', { className: 'gp-section', key: group },
-      React.createElement('div', { className: 'gp-section-title', onClick: () => toggleGroup(group) },
-        React.createElement('button', { className: 'gp-chev', onClick: (e) => { e.stopPropagation(); toggleGroup(group) } }, icon(open ? 'chevronDown' : 'chevronRight', 13)),
+      React.createElement('div', { className: 'gp-section-title', 'data-flip-sec': 'sec:' + group, onClick: () => toggleGroup(group) },
+        React.createElement('button', { className: 'gp-chev', onClick: (e) => { e.stopPropagation(); toggleGroup(group) } },
+          React.createElement('span', { className: 'gp-chev-rot' + (open ? ' gp-chev-open' : '') }, icon('chevronRight', 13))),
         React.createElement('span', { className: 'gp-section-label' }, tr(meta.titleKey)),
         React.createElement('span', { className: 'gp-spacer' }),
         hasItems ? React.createElement('span', { className: 'gp-row-actions' },
@@ -332,6 +428,7 @@ function RepoCard({ repo, sessionId, onOpenDiff, diffSel, onCloseDiff }) {
         const cls = 'gp-file-row' + (activeKey === key ? ' gp-file-active' : '') + (selKeys.has(key) ? ' gp-file-sel' : '')
         return React.createElement('div', {
           className: cls, key: group + ':' + f.path, title: f.path,
+          'data-flip-row': group + ':' + f.path, 'data-flip-path': f.path,
           // 修饰键点击阻止原生文本选区/焦点抢占（Shift 框选会带出蓝色选区）
           onMouseDown: (e) => { if (e.ctrlKey || e.metaKey || e.shiftKey) e.preventDefault() },
           onClick: (e) => onRowClick(e, f, group)
@@ -419,8 +516,11 @@ function RepoCard({ repo, sessionId, onOpenDiff, diffSel, onCloseDiff }) {
         const pushFailModal = pushFail ? React.createElement(PushFailModal, { pushFail, busy, pushRetrying, onAct: pushAct }) : null
 
 
-  // 分支菜单：切换已有分支 + 新建分支（首次打开才加载分支列表）
-  const branchMenuEl = branchMenu.open ? React.createElement('div', { className: 'gp-menu', onClick: (e) => e.stopPropagation() },
+  // 分支菜单：切换已有分支 + 新建分支（首次打开才加载分支列表），从按钮角点平滑展开
+  const branchMenuEl = React.createElement(AnimatedMenu, {
+    open: branchMenu.open, anchor: 'right',
+    contentKey: (branchMenu.loading ? 'L' : '') + ':' + (branchMenu.creating ? 'C' : '') + ':' + (branchMenu.data && branchMenu.data.branches ? branchMenu.data.branches.length : 0)
+  },
     branchMenu.loading ? React.createElement('div', { className: 'gp-menu-note' }, tr('loadingBranches')) : branchMenu.error ? React.createElement('div', { className: 'gp-menu-note' }, branchMenu.error) :
       React.createElement('div', null,
         (branchMenu.data && branchMenu.data.branches ? branchMenu.data.branches : []).map((b) => React.createElement('button', { key: b.name, className: 'gp-menu-item', onClick: () => { setBranchMenu((x) => ({ ...x, open: false })); if (!b.current) runWrite('switch', () => callRpc('switchBranch', { repoId: repo.id, branch: b.name, create: false, sessionId })) } },
@@ -430,11 +530,13 @@ function RepoCard({ repo, sessionId, onOpenDiff, diffSel, onCloseDiff }) {
         branchMenu.creating ? React.createElement('div', { className: 'gp-menu-note' },
           React.createElement('input', { className: 'gp-menu-input', autoFocus: true, value: branchMenu.newName, placeholder: tr('newBranchName'), onChange: (e) => setBranchMenu((x) => ({ ...x, newName: e.target.value })), onKeyDown: (e) => { if (e.key === 'Enter' && branchMenu.newName.trim()) { setBranchMenu((x) => ({ ...x, open: false, creating: false })); runWrite('switch', () => callRpc('switchBranch', { repoId: repo.id, branch: branchMenu.newName.trim(), create: true, sessionId })) } } }),
           React.createElement('button', { className: 'gp-btn', style: { marginTop: 4 }, onClick: () => { const nm = branchMenu.newName.trim(); setBranchMenu((x) => ({ ...x, open: false, creating: false })); if (nm) runWrite('switch', () => callRpc('switchBranch', { repoId: repo.id, branch: nm, create: true, sessionId })) } }, tr('createAndSwitch'))) :
-          React.createElement('button', { className: 'gp-menu-item', onClick: () => setBranchMenu((x) => ({ ...x, creating: true, newName: '' })) }, icon('plus', 12), tr('newBranch')))
-  ) : null
+          React.createElement('button', { className: 'gp-menu-item', onClick: () => setBranchMenu((x) => ({ ...x, creating: true, newName: '' })) }, icon('plus', 12), tr('newBranch'))))
 
   // 更多操作菜单：Pull / Push / Stash + 危险操作（Reset / Clean，弹确认窗）
-  const moreMenuEl = moreMenu.open ? React.createElement('div', { className: 'gp-menu', onClick: (e) => e.stopPropagation() },
+  const moreMenuEl = React.createElement(AnimatedMenu, {
+    open: moreMenu.open, anchor: 'right',
+    contentKey: mergeInProgress ? 'M1' : 'M0'
+  },
     React.createElement('button', { className: 'gp-menu-item', onClick: () => { setMoreMenu((x) => ({ ...x, open: false })); runWrite('pull', () => callRpc('pull', { repoId: repo.id, sessionId })) } }, tr('morePull')),
     React.createElement('button', { className: 'gp-menu-item', onClick: () => { setMoreMenu((x) => ({ ...x, open: false })); runWrite('push', () => callRpc('push', { repoId: repo.id, sessionId })) } }, tr('morePush')),
     React.createElement('button', { className: 'gp-menu-item', onClick: () => { setMoreMenu((x) => ({ ...x, open: false })); runWrite('stash', () => callRpc('stashPush', { repoId: repo.id, message: 'stash @ ' + new Date().toLocaleString(), sessionId })) } }, tr('moreStash')),
@@ -446,13 +548,22 @@ function RepoCard({ repo, sessionId, onOpenDiff, diffSel, onCloseDiff }) {
     // 危险操作：弹确认窗（与放弃更改同款），确认后执行
     React.createElement('button', { className: 'gp-menu-item', disabled: !!busy, onClick: () => { setMoreMenu((x) => ({ ...x, open: false })); setConfirmDanger('reset-soft') } }, tr('moreResetSoft')),
     React.createElement('button', { className: 'gp-menu-item', disabled: !!busy, onClick: () => { setMoreMenu((x) => ({ ...x, open: false })); setConfirmDanger('reset-hard') } }, tr('moreResetHard')),
-    React.createElement('button', { className: 'gp-menu-item', disabled: !!busy, onClick: () => { setMoreMenu((x) => ({ ...x, open: false })); setConfirmDanger('clean') } }, tr('moreClean'))
-  ) : null
+    React.createElement('button', { className: 'gp-menu-item', disabled: !!busy, onClick: () => { setMoreMenu((x) => ({ ...x, open: false })); setConfirmDanger('clean') } }, tr('moreClean')))
 
-  const head = React.createElement('div', { className: 'gp-repo-head', onClick: () => setCollapsed((c) => !c) },
-    React.createElement('button', { className: 'gp-btn-icon', onClick: (e) => { e.stopPropagation(); setCollapsed((c) => !c) } }, icon(isCollapsed ? 'chevronRight' : 'chevronDown')),
-    React.createElement('span', { className: 'gp-repo-name', title: repo.path }, repo.name),
-    data ? React.createElement('span', { className: 'gp-branch' }, icon('branch', 12), data.branch) : null,
+  // ===== 标题行 =====
+  // 分两段（样式见 styles.js 的 .gp-repo-meta / .gp-repo-actions / .gp-narrow）：
+  //   repoMeta    —— 分支 chip + ↓↑ + 各组计数。面板窄到单行放不下时，这一段整体换到
+  //                  标题行第二行、与仓库名左对齐；它自己还能再折行兜住极窄（native 右栏）。
+  //   repoActions —— 刷新占位 / Pull / 分支 / ⋯。flex:0 0 auto，任何宽度下都贴右、不被推走。
+  // 为什么要分组：单行里除仓库名外全是 nowrap 的定尺元素（分支 chip、↓↑、计数、按钮），
+  // 没有负空间可挤；多仓库时这几项齐了就会把整行推出卡片右缘、右侧按钮跑出面板
+  //（用户实测的「整体往右移动 + 仓库标题栏错位」；单仓库通常没这么多计数才看不出来）。
+  // 宽屏下两段的成员顺序与间距和原先逐项平铺完全一致，视觉零变化。
+  const repoMeta = React.createElement('span', { className: 'gp-repo-meta' },
+    // 分支名单独包一层：省略号只能挂在文字块上（.gp-branch-name），
+    // 直接放在 inline-flex 的 chip 里会变成匿名文本项，text-overflow 不生效。宽屏下
+    // 分支 chip 排在名字之后收缩；chip 上有 title=data.branch，截断时悬停可看全名。
+    data ? React.createElement('span', { className: 'gp-branch', title: data.branch }, icon('branch', 12), React.createElement('span', { className: 'gp-branch-name' }, data.branch)) : null,
     // ↓↑ 由纯展示计数升级为两个可点击动作区：↓ = Pull（fetch 上游并合并）、↑ = Push
     // （推送到上游）。与右侧专用 Pull 按钮、⋯ 菜单里的 Push 同级——同样走 runWrite 的
     // 锁/审计/刷新语义；busy 期间对应一侧换成转圈并禁用；stopPropagation 防止冒泡到整头
@@ -467,8 +578,9 @@ function RepoCard({ repo, sessionId, onOpenDiff, diffSel, onCloseDiff }) {
     // 冲突计数放在三组计数之前：折叠面板时它是唯一还能看见的冲突信号
     data && totalConflicted > 0 ? React.createElement('span', { className: 'gp-count gp-count-conflict', title: fmt(tr('conflictedNTitle'), { n: totalConflicted }) }, icon('warning', 12), totalConflicted) : null,
     data && totalUnstaged > 0 ? React.createElement('span', { className: 'gp-count gp-count-unstaged', title: fmt(tr('unstagedNTitle'), { n: totalUnstaged }) }, icon('dot', 7), totalUnstaged) : null,
-    data && totalUntracked > 0 ? React.createElement('span', { className: 'gp-count gp-count-untracked', title: fmt(tr('untrackedNTitle'), { n: totalUntracked }) }, icon('dot', 7), totalUntracked) : null,
-    React.createElement('span', { className: 'gp-spacer' }),
+    data && totalUntracked > 0 ? React.createElement('span', { className: 'gp-count gp-count-untracked', title: fmt(tr('untrackedNTitle'), { n: totalUntracked }) }, icon('dot', 7), totalUntracked) : null)
+
+  const repoActions = React.createElement('span', { className: 'gp-repo-actions' },
     /* 仓库级「刷新状态」按钮已移除：状态刷新统一由顶部「重新扫描」（全量）+ 自动轮询（定向）触发；
        加载期间在原位置放一个等宽 spinner 占位，保留加载反馈且不抖动布局 */
     status.loading ? React.createElement('span', { className: 'gp-btn-icon', style: { cursor: 'default' } }, React.createElement('span', { className: 'gp-spinner' })) : null,
@@ -478,7 +590,15 @@ function RepoCard({ repo, sessionId, onOpenDiff, diffSel, onCloseDiff }) {
       branchMenuEl),
     React.createElement('div', { className: 'gp-menu-wrap' },
       React.createElement('button', { className: 'gp-btn-icon', title: tr('moreActions'), onClick: (e) => { e.stopPropagation(); openMoreMenu() } }, icon('ellipsis')),
-      moreMenuEl),
+      moreMenuEl))
+
+  const head = React.createElement('div', { className: 'gp-repo-head', onClick: () => setCollapsed((c) => !c) },
+    React.createElement('button', { className: 'gp-btn-icon', onClick: (e) => { e.stopPropagation(); setCollapsed((c) => !c) } },
+      React.createElement('span', { className: 'gp-chev-rot' + (!isCollapsed ? ' gp-chev-open' : '') }, icon('chevronRight'))),
+    React.createElement('span', { className: 'gp-repo-name', title: repo.path }, repo.name),
+    repoMeta,
+    React.createElement('span', { className: 'gp-spacer' }),
+    repoActions,
     (branchMenu.open || moreMenu.open) ? React.createElement('div', { className: 'gp-menu-backdrop', onClick: (e) => { e.stopPropagation(); closeAllMenus() } }) : null)
 
   const body = isCollapsed ? null :
@@ -511,15 +631,15 @@ function RepoCard({ repo, sessionId, onOpenDiff, diffSel, onCloseDiff }) {
           renderGroup('staged', data && data.staged),
           renderGroup('unstaged', data && data.unstaged),
           renderGroup('untracked', data && data.untracked)),
-      React.createElement('div', { className: 'gp-history-head', onClick: () => setHistoryOpen((o) => !o) },
-        icon(historyOpen ? 'chevronDown' : 'chevronRight', 12),
+      React.createElement('div', { className: 'gp-history-head', 'data-flip-sec': 'sec:history', onClick: () => setHistoryOpen((o) => !o) },
+        React.createElement('span', { className: 'gp-chev-rot' + (historyOpen ? ' gp-chev-open' : '') }, icon('chevronRight', 12)),
         icon('history'),
         tr('history')),
       historyOpen ? React.createElement(GitGraphView, { repo, onOpenDiff, diffSel }) : null)
 
   // 确认弹窗用 fixed 定位，放在卡片外层（Fragment），避免任何卡片内堆叠上下文干扰
   return React.createElement(React.Fragment, null,
-    React.createElement('div', { className: 'gp-repo-card' }, head, body),
+    React.createElement('div', { className: 'gp-repo-card', ref: cardRef }, head, body),
     discardModal,
     dangerModal,
     pushFailModal)

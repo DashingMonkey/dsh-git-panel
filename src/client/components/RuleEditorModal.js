@@ -5,6 +5,7 @@ import { tr, fmt } from '../i18n.js'
 import { pushToast } from '../store.js'
 import { icon } from '../icons.js'
 import { parseRulesYaml, emitRulesYaml } from '../lib/rulesYaml.js'
+import { ModalShell } from './MotionShells.js'
 function RuleEditorModal({ repo, onClose }) {
   // 双缓冲：全局 / 仓库各一套编辑内容；scope 单选即生效来源（切换走 rulesSetScope，
   // 切到仓库时缓冲区以 Host 返回的仓库文件内容为准）
@@ -162,18 +163,18 @@ function RuleEditorModal({ repo, onClose }) {
           React.createElement('div', { className: 'gp-rule-preview-title' }, tr('userCtxTitle')),
           previewUser))))
 
-  const foot = React.createElement('div', { className: 'gp-modal-foot' },
+  const renderFoot = (close) => React.createElement('div', { className: 'gp-modal-foot' },
     React.createElement('button', { className: 'gp-btn', onClick: onRestoreDefault, disabled: !loaded || resetting, title: tr('restoreDefaults') }, resetting ? tr('restoring') : tr('restoreDefaults')),
-    React.createElement('button', { className: 'gp-btn', onClick: onClose }, tr('cancel')),
+    React.createElement('button', { className: 'gp-btn', onClick: close }, tr('cancel')),
     React.createElement('button', { className: 'gp-btn gp-btn-primary', onClick: onSave, disabled: saving || !loaded }, saving ? tr('saving') : tr('save')))
 
-  return React.createElement('div', { className: 'gp-modal-backdrop', onClick: onClose },
-    React.createElement('div', { className: 'gp-modal', onClick: (e) => e.stopPropagation() },
+  return React.createElement(ModalShell, { cardClassName: 'gp-modal', onClose, enableEsc: true }, (close) =>
+    React.createElement(React.Fragment, null,
       React.createElement('div', { className: 'gp-modal-head' },
         icon('gear', 15),
         React.createElement('span', { className: 'gp-spacer' }, tr('ruleEditorTitle')),
-        React.createElement('button', { className: 'gp-btn-icon', onClick: onClose, title: tr('close') }, icon('close'))),
+        React.createElement('button', { className: 'gp-btn-icon', onClick: close, title: tr('close') }, icon('close'))),
       body,
-      foot))
+      renderFoot(close)))
 }
 export { RuleEditorModal }

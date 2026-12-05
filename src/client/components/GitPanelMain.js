@@ -6,6 +6,7 @@ import { callRpc } from '../api.js'
 import { tr, fmt, applyLocale } from '../i18n.js'
 import { store, savePrefInt, pushToast, useStore } from '../store.js'
 import { icon } from '../icons.js'
+import { prefersReducedMotion } from '../lib/motion.js'
 import { useCollapseAnimation } from '../hooks/useCollapseAnimation.js'
 import { useWidthDrag } from '../hooks/useWidthDrag.js'
 import { DockSync, RAIL_W } from './dock.js'
@@ -110,8 +111,35 @@ function GitPanelMain({ useSessions, useWorkspaces, sessionIdHint }) {
     window.addEventListener('resize', onRz)
     return () => window.removeEventListener('resize', onRz)
   }, [])
-  // 折叠/展开滑动动效（见 useCollapseAnimation）：折叠开始前先关 diff 抽屉
-  const { collAnim, startCollapse, startExpand } = useCollapseAnimation(() => setDiffSel(null))
+  // ===== 窄面板守卫：仓库卡片标题行折成两行 =====
+  // 面板宽度来源不一：dock 是左缘拖拽出来的 panelW，native 是 DSH 右栏给的宽度。
+  // 两者都只表现为「.gp-panel 元素有多宽」，所以直接观测面板元素——不按模式猜，
+  // 也不看视口宽度（窄窗退化成覆盖态、右栏被拖窄都覆盖得到）。
+  // 低于断点时给面板根节点挂 .gp-narrow（见 styles.js 的 .gp-narrow 段）：卡片标题行
+  // 把「分支 + ↓↑ + 各组计数」整段换到第二行，单行放不下时整行溢出、右侧按钮被推出
+  // 面板的问题随之消失。断点 500 = 实测包络：最坏的一张头（长仓库名 + 长分支 +
+  // ↓↑ + 四组计数含冲突）在 520px 能单行放下，再窄就必须换行，否则 meta 会压到按钮上。
+  // ResizeObserver 缺失的宿主（老环境 / vm 冒烟）按宽屏单行处理。
+  const NARROW_PANEL_W = 500
+  const panelRef = React.useRef(null)
+  const [narrowPanel, setNarrowPanel] = React.useState(false)
+  React.useEffect(() => {
+    const el = panelRef.current
+    if (!el || typeof ResizeObserver !== 'function') return undefined
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries && entries[0]
+      const w = entry && entry.contentRect ? entry.contentRect.width : (el.clientWidth || 0)
+      // 同值时 React 自动 bail out：拖拽期间只在跨断点那一刻重渲染一次
+      setNarrowPanel(w > 0 && w < NARROW_PANEL_W)
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+    // 面板元素会随「模式切换 / 折叠 / 关闭」整套卸载重挂，必须重新取 ref 再观测。
+    // 依赖写 s.layout 而不是下面才声明的 nativePane：折叠态 TDZ 崩溃的同源形态，
+    // 声明前使用会被构建期的 no-use-before-define 守卫拦下。
+  }, [s.layout, s.panelOpen, s.collapsed])
+  // 折叠/展开连续变形动效（见 useCollapseAnimation，中途可打断反转）：折叠开始前先关 diff 抽屉
+  const { collAnim, startCollapse, startExpand, toggleCollapse } = useCollapseAnimation(() => setDiffSel(null))
   // 折叠相方向必须在组件顶部就取：下面 native/showDocked 的形态分岔要先读它。
   // 曾经它只声明在 return 前的渲染段，而 showDocked 的表达式在 s.collapsed 为 true
   // 时会访问它 —— const 的 TDZ 让整个 GitPanelMain 在挂载期就抛
@@ -173,7 +201,7 @@ function GitPanelMain({ useSessions, useWorkspaces, sessionIdHint }) {
   // sidebar.right.pane.tab 注册）。这里只负责形态分岔：native 时不渲染停靠/浮层面板，
   // 把 header + main 装进 .gp-pane-host 容器；其余逻辑（扫描/自动刷新/草稿）全部共用。
   const nativePane = s.layout === 'native'
-  const showDocked = !nativePane && (!s.collapsed || collDir === 'expand')
+  const showDocked = !nativePane && (!s.collapsed || !!collAnim)
   // native 没有折叠形态：顶栏不渲染折叠按钮、railMounted 也排除 native（见下），
   // 历史版本的 gp-collapsed 残留由 apply 期一次性归一（index.js），这里不再动它——
   // 每次进入 native 都复位会吞掉用户的 dock 折叠偏好。
@@ -268,7 +296,7 @@ function GitPanelMain({ useSessions, useWorkspaces, sessionIdHint }) {
     // native 的 chip 已经带图标和「Git Panel」，顶栏不再重复标题（只留工作区名与
     // 操作按钮）；dock 的标题仍是折叠开关（有竖条兜底展开）。native 没有
     // 折叠落点，点它只会把 44px 挤压写进宿主 frame 且无路可回（用户实测故障）。
-    nativePane ? null : React.createElement('button', { className: 'gp-title gp-title-btn', onClick: startCollapse }, icon('branch', 15), 'Git Panel'),
+    nativePane ? null : React.createElement('button', { className: 'gp-title gp-title-btn', onClick: collAnim ? toggleCollapse : startCollapse }, icon('branch', 15), 'Git Panel'),
     wsPath ? React.createElement('span', { className: 'gp-ws-name', title: wsPath }, wsTitle || wsPath.split(/[\\/]/).filter(Boolean).pop()) : null,
     React.createElement('div', { className: 'gp-header-actions' },
       React.createElement('button', { className: 'gp-btn-icon', title: tr('rescan'), onClick: () => doScan(wsPath || scan.root, true) }, icon('refresh')),
@@ -318,55 +346,75 @@ function GitPanelMain({ useSessions, useWorkspaces, sessionIdHint }) {
             },
           })))
 
-  // 折叠/展开渲染：稳态只渲染一种形态（panelOpen 语义不变，自动刷新轮询继续）；
-  // 过渡相内面板与竖条同时在场 —— 离场元素 translateX(100%) 右滑出屏（禁指针），
-  // 进场元素从右缘屏外滑入。diff 抽屉在折叠时已关闭（折叠动作里 setDiffSel(null)）。
+  // 折叠/展开连续变形（模式 c + 中途可打断）：稳态只渲染一种形态；过渡相内单容器
+  // 以 GPU clip-path 在 panelW ↔ RAIL_W 之间连续变形，正文在前 34% 淡出、竖条过 48% 淡入
+  // （零挤压文字、零重影），全程不锁输入，点击标题或竖条立刻从当前帧平滑折返。
   // collDir 已提到组件顶部（形态分岔要读），这里只取动画进度。
   const collOn = !!(collAnim && collAnim.entered)
+  const morphP = collAnim ? collAnim.progress : (s.collapsed ? 1 : 0)
   const panelOff = collDir === 'collapse' ? collOn : collDir === 'expand' ? !collOn : false
-  const railOff = collDir === 'collapse' ? !collOn : collDir === 'expand' ? collOn : false
 
   // 停靠生效条件：偏好 dock + 视口 ≥1200px（窄窗退化为「覆盖不挤压」——DSH 自身
   // sidebar 在 1024px 也会自动折叠，停靠挤压在窄窗会把对话列压死）+ 面板可见
   // （打开 + 未折叠 + 非离场相位）。面板离场（panelOff）即解除挤压，
-  // padding 过渡与面板滑出/滑入同步（同曲线同时长）。浮窗 overlay 模式已下线，
+  // padding 过渡与面板变形同步（同曲线同时长）。浮窗 overlay 模式已下线，
   // 但这条「窄窗不挤压」的退化路径保留：它就是原先浮窗采用的几何形态。
   const panelVisible = s.panelOpen && (!s.collapsed || collDir === 'expand')
   const dockActive = s.layout === 'dock' && innerW >= 1200 && panelVisible && !panelOff
 
   // 折叠竖条并入同一挤压通道（mini-dock）：竖条是 fixed 全高覆盖层，不在布局上
   // 让位会盖住对话列右缘（会话头部 Session log 按钮、消息与输入框右段）。折叠
-  // 稳态与收进相（rail 滑入）以 RAIL_W 顶替面板宽——padding 从 panelW 平滑收到
-  // 44px；展开相（rail 滑出）目标取 0：dock 模式下一帧即被 dockActive 接管
-  // （44→panelW），窄窗不挤压时 padding 随竖条滑出同步收 0（若保持 44 到竖条
-  // 卸载，收尾帧会无过渡跳变）。宽视口守卫与 dock 同阈值；窄窗维持覆盖不挤压。
-  // native 必须整体排除：页签面板在右栏，没有竖条可展开，此时写 44px 只会在
-  // 对话区右缘留下一条「侧边栏模式收起」同款空白且无法复原（用户实测故障）。
+  // 稳态与收进相以 RAIL_W 顶替面板宽——padding 从 panelW 平滑收到 44px；
+  // 展开相目标取 0：dock 模式下一帧即被 dockActive 接管（44→panelW），
+  // 窄窗不挤压时 padding 随竖条同步收 0。native 必须整体排除。
   const railMounted = !nativePane && (s.collapsed || collDir === 'collapse')
+  const showRail = railMounted || (!nativePane && !!collAnim)
   const railPush = railMounted && innerW >= 1200
   const pushOn = dockActive || railPush
   const pushW = dockActive ? s.panelW : (collDir === 'expand' ? 0 : RAIL_W)
 
+  const rmMorph = !!collAnim && prefersReducedMotion()
+  const morphInset = collAnim && !rmMorph ? Math.max(0, morphP * (s.panelW - RAIL_W)) : 0
+  const panelBodyOpacity = collAnim
+    ? (rmMorph ? (1 - morphP) : Math.max(0, Math.min(1, 1 - morphP / 0.34)))
+    : 1
+  const railMorphOpacity = collAnim
+    ? (rmMorph ? morphP : Math.max(0, Math.min(1, (morphP - 0.48) / 0.44)))
+    : 1
+
   // native 下不渲染停靠面板/折叠竖条：形态分岔在下方 paneHost 一处完成。
+  const panelStyle = collAnim
+    ? (rmMorph
+        ? { width: s.panelW + 'px', opacity: panelBodyOpacity.toFixed(3), pointerEvents: collDir === 'collapse' ? 'none' : undefined }
+        : { width: s.panelW + 'px', clipPath: 'inset(0 0 0 ' + morphInset.toFixed(1) + 'px)' })
+    : { width: s.panelW + 'px' }
   const panel = showDocked ? React.createElement('div', {
-    className: 'gp-panel' + (resizing ? ' gp-noanim' : ''),
-    style: { width: s.panelW + 'px', transform: panelOff ? 'translateX(100%)' : 'none', pointerEvents: collDir === 'collapse' ? 'none' : undefined }
+    className: 'gp-panel' + (resizing ? ' gp-noanim' : '') + (collAnim ? ' gp-panel-morphing' : '') + (narrowPanel ? ' gp-narrow' : ''),
+    ref: panelRef,
+    style: panelStyle
   },
+    collAnim && !rmMorph ? React.createElement('div', {
+      className: 'gp-dock-morph-border',
+      style: { transform: 'translate3d(' + morphInset.toFixed(1) + 'px, 0, 0)' }
+    }) : null,
     React.createElement('div', {
       className: 'gp-resize' + (resizing ? ' gp-resize-active' : ''),
       title: tr('resizeTitle'),
       onPointerDown: (e) => { e.preventDefault(); widthDrag.begin(); setResizing(true) }
     }),
-    header,
-    React.createElement('div', { className: 'gp-main' }, body)) : null
+    React.createElement('div', {
+      style: { display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0, opacity: collAnim && !rmMorph ? panelBodyOpacity.toFixed(3) : undefined }
+    },
+      header,
+      React.createElement('div', { className: 'gp-main' }, body))) : null
 
-  // 折叠态的竖条把手（native 不给——右栏开始页卡片即入口）。「面板关闭 + 按钮隐藏」的
-  // 兜底在上面的提前 return 里单独渲染：这一行到那种状态根本执行不到，旧版本试图在这里
-  // 用 `toggleHidden && !effectiveOpen` 兜底，那个分支永远为假，等于没有入口。
-  const rail = !nativePane && (s.collapsed || collDir === 'collapse') ? React.createElement('button', {
-    className: 'gp-rail', title: tr('expandTitle'),
-    style: { transform: railOff ? 'translateX(100%)' : 'none', pointerEvents: collDir === 'expand' ? 'none' : undefined },
-    onClick: startExpand
+  // 折叠态的竖条把手（native 不给——右栏开始页卡片即入口）。过渡相内叠在变形壳最右 44px，
+  // 随进度淡入淡出，且点击可立即反转方向（不锁输入）。
+  const rail = showRail ? React.createElement('button', {
+    className: 'gp-rail' + (collAnim ? ' gp-rail-morphing' : ''),
+    title: tr('expandTitle'),
+    style: collAnim ? { opacity: railMorphOpacity.toFixed(3), pointerEvents: railMorphOpacity < 0.1 && collDir === 'expand' ? 'none' : undefined } : undefined,
+    onClick: collAnim ? toggleCollapse : startExpand
   },
     icon('branch', 16),
     React.createElement('span', { className: 'gp-rail-label' }, 'Git Panel')) : null
@@ -381,7 +429,7 @@ function GitPanelMain({ useSessions, useWorkspaces, sessionIdHint }) {
   // 段只负责「去 fixed、宽满容器」的覆写——少了这层选择器就是死代码，面板没有底色。
   // 不放左缘拖拽手柄：侧栏宽度由 DSH 自身的边缘手势管理，重复的手柄会与它冲突。
   const paneHost = nativePane ? React.createElement('div', { className: 'gp-pane-host' },
-    React.createElement('div', { className: 'gp-panel' },
+    React.createElement('div', { className: 'gp-panel' + (narrowPanel ? ' gp-narrow' : ''), ref: panelRef },
       header,
       React.createElement('div', { className: 'gp-main' }, body))) : null
 

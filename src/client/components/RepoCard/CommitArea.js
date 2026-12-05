@@ -10,6 +10,7 @@ import { icon } from '../../icons.js'
 import { fmtTokens } from '../../lib/util.js'
 import { RuleEditorModal } from '../RuleEditorModal.js'
 import { GenModelModal } from '../GenModelModal.js'
+import { AnimatedMenu } from '../MotionShells.js'
 // 提交区：提交 / 提交并推送默认只处理已暂存（staged）文件，「暂存即选择」；
 // worktreePaths（未暂存 ∪ 未跟踪）用于两条回退路径：
 //   - 「✦ 生成」在暂存区为空时按全部未暂存改动解析（见 doGenerate 的空 files 口径）；
@@ -424,15 +425,17 @@ function CommitArea({ repo, sessionId, stagedPaths, worktreePaths, hasChanges, m
     }).catch(() => {})
   }
 
-  const rulesMenu = rulesMenuOpen ? React.createElement('div', { className: 'gp-menu', style: { right: 'auto', left: 0 } },
+  const rulesMenu = React.createElement(AnimatedMenu, {
+    open: rulesMenuOpen, anchor: 'left', style: { right: 'auto', left: 0 },
+    contentKey: (rulesInfo ? rulesInfo.source : '') + ':' + (genModel || '')
+  },
     React.createElement('button', { className: 'gp-menu-item', onClick: () => { setRulesMenuOpen(false); setOpenRules(true) } }, tr('editRules')),
     React.createElement('button', { className: 'gp-menu-item', onClick: () => { setRulesMenuOpen(false); callRpc('rulesCopy', { repoId: repo.id }).then((r) => pushToast(r && r.ok ? 'success' : 'error', r && r.ok ? (r.summary || tr('copied')) : (r && r.error) || tr('copyFailed'))).catch(() => pushToast('error', tr('copyFailed'))) } }, tr('copyRules')),
     React.createElement('div', { className: 'gp-menu-sep' }),
     React.createElement('button', { className: 'gp-menu-item', onClick: () => { setRulesMenuOpen(false); setOpenGenModel(true) } }, tr('genModelConfig')),
     React.createElement('div', { className: 'gp-menu-sep' }),
     React.createElement('div', { className: 'gp-menu-note' }, fmt(tr('effectiveRules'), { s: rulesInfo ? (rulesInfo.source === 'repo' ? tr('repoRules') : rulesInfo.source === 'global' ? tr('globalRules') : tr('ruleBuiltin')) : tr('loading') })),
-    genModel ? React.createElement('div', { className: 'gp-menu-note' }, fmt(tr('genModelCurrent'), { m: genModel })) : null
-  ) : null
+    genModel ? React.createElement('div', { className: 'gp-menu-note' }, fmt(tr('genModelCurrent'), { m: genModel })) : null)
 
   return React.createElement('div', { className: 'gp-commit-area' + (busy === 'generate' ? ' gp-generating' : '') },
     React.createElement('textarea', { className: 'gp-textarea', rows: lineCount, value: message, placeholder: tr('msgPlaceholder'), onChange: (e) => setMessage(e.target.value), onKeyDown: (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); doCommit(false) } } }),

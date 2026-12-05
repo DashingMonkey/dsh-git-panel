@@ -10,6 +10,15 @@ import { isImagePath, fmtBytes, splitPath, glyphOf, GROUP_META } from '../lib/ut
 import { useEnterTransition } from '../hooks/useEnterTransition.js'
 import { useWidthDrag } from '../hooks/useWidthDrag.js'
 import { useDiffRuler } from '../hooks/useDiffRuler.js'
+import {
+  MOTION_EASE,
+  RM_DURATION,
+  prefersReducedMotion,
+  safeAnimate,
+  measureOriginDelta,
+  snapshotRect,
+  restoreFocus
+} from '../lib/motion.js'
 // DiffDrawer：点击文件后从面板左缘向左滑出的浮层查看器。
 //   - 抽屉右缘与面板左缘齐平（覆盖在聊天区上方），文件列表保持可见，点别的文件直接切换；
 //   - 遮罩仅覆盖抽屉左侧区域（聊天区），点击遮罩或按 Esc 关闭；
@@ -38,37 +47,169 @@ import { useDiffRuler } from '../hooks/useDiffRuler.js'
 // 单侧图片格：标签（旧/新 徽标 + 实测像素尺寸 + 文件大小）+ 棋盘格图框。
 // 尺寸在 img onLoad 后从 naturalWidth/Height 读取（无需解码库）。
 // 无图时显示 note（超限大小 / 无此版本 / 错误信息）；有图可点击进全屏 lightbox。
-function ImagePane({ img, note, kind, onZoom }) {
+function ImagePane({ img, note, kind, onZoom, thumbRefs, zoomedKind }) {
   const [dim, setDim] = React.useState('')
   const onImgLoad = (e) => {
     const el = e && e.target
     if (el && el.naturalWidth) setDim(el.naturalWidth + '×' + el.naturalHeight)
   }
+  const setBoxRef = (el) => {
+    if (!thumbRefs) return
+    if (el) thumbRefs.current[kind] = { box: el, img: el.querySelector('img') }
+    else delete thumbRefs.current[kind]
+  }
+  const dimmed = zoomedKind === kind && !prefersReducedMotion()
   return React.createElement('div', { className: 'gp-img-cell' },
     React.createElement('div', { className: 'gp-img-label' },
       React.createElement('span', { className: 'gp-img-tag gp-img-tag-' + kind }, tr(kind === 'old' ? 'imgOld' : 'imgNew')),
       dim ? React.createElement('span', { className: 'gp-img-dim' }, dim) : null,
       img && img.bytes ? React.createElement('span', { className: 'gp-img-dim' }, fmtBytes(img.bytes)) : null),
     img
-      ? React.createElement('div', { className: 'gp-img-box', title: tr('imgZoomTitle'), onClick: () => { if (onZoom) onZoom(kind) } },
+      ? React.createElement('div', {
+          ref: setBoxRef, tabIndex: 0, role: 'button',
+          className: 'gp-img-box', title: tr('imgZoomTitle'),
+          style: dimmed ? { opacity: 0.16 } : undefined,
+          onClick: () => { if (onZoom) onZoom(kind) },
+          onKeyDown: (e) => { if ((e.key === 'Enter' || e.key === ' ') && onZoom) { e.preventDefault(); onZoom(kind) } }
+        },
           React.createElement('img', { src: img.dataUrl, alt: '', draggable: false, onLoad: onImgLoad }))
       : React.createElement('div', { className: 'gp-img-note' }, note || tr('imgMissing')))
 }
 
 // 全屏 lightbox：图片按 1:1 原始尺寸显示（小于屏幕居中、超出可滚动），棋盘格底。
-// 顶部信息条：版本徽标 + 实测像素 + 文件大小 + 切换提示（两版都在时）+ 关闭按钮。
-// Esc / 点遮罩 / 关闭按钮退出；左右方向键在新旧版之间切换（无需退出重进）。
-// 键盘监听用 capture 阶段并 stopPropagation——先于 diff 抽屉的 Esc（bubble）
-// 触发，lightbox 打开时 Esc 只关 lightbox、不连带关抽屉（与确认弹窗同一模式）。
-function ImageLightbox({ img, kind, both, onSwitch, onClose }) {
+// 模式 b/e 共享元素展开：从对应缩略图矩形 FLIP 缩放平移至视口，顶栏 45% 后淡入；
+// 关闭沿原路缩回当前版本对应的缩略图并归还焦点；左右键切换不闪黑底。
+function ImageLightbox({ img, kind, both, thumbRefs, onSwitch, onClose }) {
   const [dim, setDim] = React.useState('')
+  const overlayRef = React.useRef(null)
+  const headRef = React.useRef(null)
+  const imgRef = React.useRef(null)
+  const closeBtnRef = React.useRef(null)
+  const enteredRef = React.useRef(false)
+  const closingRef = React.useRef(false)
+  const prevKindRef = React.useRef(kind)
+
+  const getThumbNode = (k) => {
+    const entry = thumbRefs && thumbRefs.current ? thumbRefs.current[k] : null
+    if (!entry) return { box: null, img: null }
+    return { box: entry.box, img: entry.img || (entry.box ? entry.box.querySelector('img') : null) }
+  }
+
+  const runEnterAnim = React.useCallback(() => {
+    if (enteredRef.current) return
+    const overlay = overlayRef.current
+    const head = headRef.current
+    const imgEl = imgRef.current
+    if (!overlay || !imgEl) return
+    const dstRect = snapshotRect(imgEl)
+    if (!dstRect) return
+    enteredRef.current = true
+    const rm = prefersReducedMotion()
+    if (rm) {
+      safeAnimate(overlay, [{ opacity: 0 }, { opacity: 1 }], { duration: RM_DURATION, easing: 'ease' })
+    } else {
+      const thumb = getThumbNode(kind)
+      const srcRect = snapshotRect(thumb.img || thumb.box)
+      const delta = measureOriginDelta(srcRect, dstRect, 0.08)
+      safeAnimate(overlay, [
+        { backgroundColor: 'rgba(0,0,0,0)' },
+        { backgroundColor: 'rgba(0,0,0,.62)' }
+      ], { duration: 300, easing: MOTION_EASE })
+      if (delta) {
+        safeAnimate(imgEl, [
+          { transform: 'translate3d(' + delta.dx.toFixed(1) + 'px, ' + delta.dy.toFixed(1) + 'px, 0) scale(' + delta.sx.toFixed(3) + ', ' + delta.sy.toFixed(3) + ')' },
+          { transform: 'translate3d(0, 0, 0) scale(1, 1)' }
+        ], { duration: 320, easing: MOTION_EASE })
+      } else {
+        safeAnimate(imgEl, [{ opacity: 0, transform: 'scale(0.92)' }, { opacity: 1, transform: 'none' }], { duration: 260, easing: MOTION_EASE })
+      }
+      if (head) {
+        safeAnimate(head, [
+          { opacity: 0, offset: 0 },
+          { opacity: 0, offset: 0.45 },
+          { opacity: 1, offset: 1 }
+        ], { duration: 320, easing: MOTION_EASE })
+      }
+    }
+    if (closeBtnRef.current && typeof closeBtnRef.current.focus === 'function') {
+      try { closeBtnRef.current.focus({ preventScroll: true }) } catch (e) { /* ignore */ }
+    }
+  }, [kind, thumbRefs])
+
   const onImgLoad = (e) => {
     const el = e && e.target
     if (el && el.naturalWidth) setDim(el.naturalWidth + '×' + el.naturalHeight)
+    runEnterAnim()
   }
+
+  React.useLayoutEffect(() => {
+    if (imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth) runEnterAnim()
+  }, [runEnterAnim])
+
+  // 旧版 ↔ 新版方向轻滑切换（黑底稳态不闪）
+  React.useLayoutEffect(() => {
+    if (prevKindRef.current === kind) return
+    const dir = kind === 'new' ? 1 : -1
+    prevKindRef.current = kind
+    const imgEl = imgRef.current
+    if (!imgEl) return
+    if (prefersReducedMotion()) {
+      safeAnimate(imgEl, [{ opacity: 0.25 }, { opacity: 1 }], { duration: RM_DURATION, easing: 'ease' })
+    } else {
+      safeAnimate(imgEl, [
+        { opacity: 0.25, transform: 'translate3d(' + (dir * 24) + 'px, 0, 0) scale(0.96)' },
+        { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' }
+      ], { duration: 220, easing: MOTION_EASE })
+    }
+  }, [kind])
+
+  const requestClose = React.useCallback(() => {
+    if (closingRef.current) return
+    closingRef.current = true
+    const overlay = overlayRef.current
+    const head = headRef.current
+    const imgEl = imgRef.current
+    const thumb = getThumbNode(kind)
+    const finish = () => {
+      onClose()
+      if (thumb.box) restoreFocus(thumb.box)
+    }
+    if (!overlay || !imgEl) { finish(); return }
+    const rm = prefersReducedMotion()
+    let anim = null
+    if (rm) {
+      anim = safeAnimate(overlay, [{ opacity: 1 }, { opacity: 0 }], { duration: RM_DURATION, easing: 'ease', fill: 'forwards' })
+    } else {
+      const dstRect = snapshotRect(thumb.img || thumb.box)
+      const curRect = snapshotRect(imgEl)
+      const delta = measureOriginDelta(dstRect, curRect, 0.08)
+      if (head) {
+        safeAnimate(head, [
+          { opacity: 1, offset: 0 },
+          { opacity: 0, offset: 0.32 },
+          { opacity: 0, offset: 1 }
+        ], { duration: 270, easing: MOTION_EASE, fill: 'forwards' })
+      }
+      safeAnimate(overlay, [
+        { backgroundColor: 'rgba(0,0,0,.62)' },
+        { backgroundColor: 'rgba(0,0,0,0)' }
+      ], { duration: 270, easing: MOTION_EASE, fill: 'forwards' })
+      if (delta) {
+        anim = safeAnimate(imgEl, [
+          { transform: 'translate3d(0, 0, 0) scale(1, 1)' },
+          { transform: 'translate3d(' + delta.dx.toFixed(1) + 'px, ' + delta.dy.toFixed(1) + 'px, 0) scale(' + delta.sx.toFixed(3) + ', ' + delta.sy.toFixed(3) + ')' }
+        ], { duration: 270, easing: MOTION_EASE, fill: 'forwards' })
+      } else {
+        anim = safeAnimate(overlay, [{ opacity: 1 }, { opacity: 0 }], { duration: 200, easing: MOTION_EASE, fill: 'forwards' })
+      }
+    }
+    if (anim) anim.onfinish = finish
+    else finish()
+  }, [kind, onClose, thumbRefs])
+
   React.useEffect(() => {
     const onKey = (e) => {
-      if (e.key === 'Escape') { e.stopPropagation(); onClose(); return }
+      if (e.key === 'Escape') { e.stopPropagation(); requestClose(); return }
       if (!both) return
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         e.stopPropagation()
@@ -77,28 +218,29 @@ function ImageLightbox({ img, kind, both, onSwitch, onClose }) {
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [kind, both, onClose, onSwitch])
-  return React.createElement('div', { className: 'gp-lightbox', onClick: onClose },
-    React.createElement('div', { className: 'gp-lightbox-head', onClick: (e) => { e.stopPropagation() } },
+  }, [kind, both, requestClose, onSwitch])
+
+  return React.createElement('div', { ref: overlayRef, className: 'gp-lightbox', onClick: requestClose },
+    React.createElement('div', { ref: headRef, className: 'gp-lightbox-head', onClick: (e) => { e.stopPropagation() } },
       React.createElement('span', { className: 'gp-img-tag gp-img-tag-' + kind }, tr(kind === 'old' ? 'imgOld' : 'imgNew')),
       dim ? React.createElement('span', { className: 'gp-img-dim' }, dim) : null,
       img && img.bytes ? React.createElement('span', { className: 'gp-img-dim' }, fmtBytes(img.bytes)) : null,
       both ? React.createElement('span', { className: 'gp-lightbox-switch' }, tr('imgSwitchHint')) : null,
       React.createElement('span', { className: 'gp-lightbox-close' },
-        React.createElement('button', { title: tr('imgCloseZoom'), onClick: onClose }, icon('close')))),
+        React.createElement('button', { ref: closeBtnRef, title: tr('imgCloseZoom'), onClick: requestClose }, icon('close')))),
     // 点图片本体不关闭（stopPropagation），点 stage 空白区随外层遮罩关闭
     React.createElement('div', { className: 'gp-lightbox-stage' },
-      React.createElement('img', { src: img.dataUrl, alt: '', draggable: false, onLoad: onImgLoad, onClick: (e) => { e.stopPropagation() } })))
+      React.createElement('img', { ref: imgRef, src: img.dataUrl, alt: '', draggable: false, onLoad: onImgLoad, onClick: (e) => { e.stopPropagation() } })))
 }
 
 // 图片 diff 主体布局：并排展示各版本（单版时单图占满）；两版皆无 → 说明行
 //（超限/读取失败的原因在各自 note 里）。点击任一图片由 DiffDrawer 的 zoom 状态
 // 切到全屏 lightbox（imgState 与 lightbox 状态都在 DiffDrawer 层）。
-function buildImageBody(img, onZoom) {
+function buildImageBody(img, onZoom, thumbRefs, zoomedKind) {
   if (!img) return null
   const cells = []
-  if (img.old || img.oldNote) cells.push(React.createElement(ImagePane, { key: 'old', img: img.old, note: img.oldNote, kind: 'old', onZoom }))
-  if (img.new || img.newNote) cells.push(React.createElement(ImagePane, { key: 'new', img: img.new, note: img.newNote, kind: 'new', onZoom }))
+  if (img.old || img.oldNote) cells.push(React.createElement(ImagePane, { key: 'old', img: img.old, note: img.oldNote, kind: 'old', onZoom, thumbRefs, zoomedKind }))
+  if (img.new || img.newNote) cells.push(React.createElement(ImagePane, { key: 'new', img: img.new, note: img.newNote, kind: 'new', onZoom, thumbRefs, zoomedKind }))
   if (!cells.length) return React.createElement('div', { className: 'gp-img-note' }, tr('imgNoPreview'))
   return React.createElement('div', { className: 'gp-img-row' + (cells.length === 1 ? ' gp-img-row-one' : '') }, cells)
 }
@@ -116,6 +258,7 @@ function DiffDrawer({ repo, sel, panelW, onClose, onRequestClose, fitContainer }
   const isImg = isImagePath(sel.path)
   const [imgState, setImgState] = React.useState(null)
   const [zoom, setZoom] = React.useState(null)
+  const thumbRefs = React.useRef({})
   const [drawerW, setDrawerW] = React.useState(() => prefInt('gp-diff-w', 380, 2400, 0) || Math.min(760, Math.max(440, Math.round(window.innerWidth * 0.42))))
   const [resizing, setResizing] = React.useState(false)
   // 滑入/滑出相位：off（未入场 / sel.closing）时整屉平移到面板正后方且全透明
@@ -126,11 +269,11 @@ function DiffDrawer({ repo, sel, panelW, onClose, onRequestClose, fitContainer }
   // 入场：双 rAF 让「面板后方 + 全透明」的初始样式先完成一次绘制，再切到终态触发 transition
   useEnterTransition(true, () => setEntered(true))
 
-  // 关闭相位：滑出动效播完（240ms）后回调 onClose 真正卸载；期间切到新文件
+  // 关闭相位：滑出动效播完（260ms / 减弱动态 160ms）后回调 onClose 真正卸载；期间切到新文件
   // （父组件整体替换 diffSel、closing 复位为 false）→ effect 清理自动取消卸载
   React.useEffect(() => {
     if (!closing) return
-    closeTimerRef.current = getTimer().timeout(() => onClose(), 240)
+    closeTimerRef.current = getTimer().timeout(() => onClose(), prefersReducedMotion() ? 160 : 260)
     return () => { if (closeTimerRef.current) { closeTimerRef.current(); closeTimerRef.current = null } }
   }, [closing, onClose])
 
@@ -275,7 +418,7 @@ function DiffDrawer({ repo, sel, panelW, onClose, onRequestClose, fitContainer }
         : state.error
           ? React.createElement('div', { className: 'gp-empty' }, state.error)
           : isImg
-            ? React.createElement('div', { className: 'gp-img-wrap' }, buildImageBody(imgState, (kind) => setZoom({ kind })))
+            ? React.createElement('div', { className: 'gp-img-wrap' }, buildImageBody(imgState, (kind) => setZoom({ kind }), thumbRefs, zoom ? zoom.kind : null))
             : React.createElement('div', { className: 'gp-diff-table' },
                 parsed.meta.length ? React.createElement('div', { className: 'gp-diff-meta' }, parsed.meta.join('\n')) : null,
                 split
@@ -295,28 +438,33 @@ function DiffDrawer({ repo, sel, panelW, onClose, onRequestClose, fitContainer }
   // 不赌 body 属性 / CSS 覆写链——那条链任何一环断掉（属性没挂上、CSS 被污染）抽屉就
   // 退化成 width=100000px 的畸形块，什么都看不到。内联与 CSS 覆写双保险，任一生效即可。
   const insetStyle = fitContainer ? { position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, width: 'auto', height: '100%' } : null
-  return React.createElement(React.Fragment, null,
-    React.createElement('div', { className: 'gp-diff-backdrop' + (fitContainer ? ' gp-diff-inpane' : ''), style: fitContainer ? Object.assign({ opacity: off ? 0 : 1 }, insetStyle) : { right: panelW + 'px', opacity: off ? 0 : 1 }, onClick: requestClose }),
-    React.createElement('div', {
-      className: 'gp-diff-drawer' + (fitContainer ? ' gp-diff-inpane' : ''),
-      style: fitContainer ? Object.assign({ transform: off ? 'translateY(-100%)' : 'none' }, insetStyle) : { right: panelW + 'px', width: wEff + 'px', transform: off ? 'translateX(100%)' : 'none' }
-    },
+    const rmOff = prefersReducedMotion()
+    const drawerStyle = fitContainer
+      ? Object.assign(rmOff ? { opacity: off ? 0 : 1 } : { transform: off ? 'translateY(-100%)' : 'none' }, insetStyle)
+      : Object.assign({ right: panelW + 'px', width: wEff + 'px' }, rmOff ? { opacity: off ? 0 : 1 } : { transform: off ? 'translateX(100%)' : 'none' })
+    return React.createElement(React.Fragment, null,
+      React.createElement('div', { className: 'gp-diff-backdrop' + (fitContainer ? ' gp-diff-inpane' : ''), style: fitContainer ? Object.assign({ opacity: off ? 0 : 1 }, insetStyle) : { right: panelW + 'px', opacity: off ? 0 : 1 }, onClick: requestClose }),
       React.createElement('div', {
-        className: 'gp-diff-resize' + (resizing ? ' gp-diff-resize-active' : ''),
-        title: tr('resizeTitle'),
-        onPointerDown: (e) => { e.preventDefault(); widthDrag.begin(); setResizing(true) }
-      }),
-      head,
-      body),
-    // 全屏 lightbox：图片模式点击图片格后浮于整个页面之上（z-index 420）；
-    // 对应版本无图（超限/缺失）不会进入（onZoom 只在有图的格上触发）
-    zoom && imgState && imgState[zoom.kind]
-      ? React.createElement(ImageLightbox, {
-          img: imgState[zoom.kind], kind: zoom.kind,
-          both: !!(imgState.old && imgState.new),
-          onSwitch: (kind) => setZoom({ kind }),
-          onClose: () => setZoom(null)
-        })
-      : null)
+        className: 'gp-diff-drawer' + (fitContainer ? ' gp-diff-inpane' : ''),
+        style: drawerStyle
+      },
+        React.createElement('div', {
+          className: 'gp-diff-resize' + (resizing ? ' gp-diff-resize-active' : ''),
+          title: tr('resizeTitle'),
+          onPointerDown: (e) => { e.preventDefault(); widthDrag.begin(); setResizing(true) }
+        }),
+        head,
+        body),
+      // 全屏 lightbox：图片模式点击图片格后浮于整个页面之上（z-index 420）；
+      // 对应版本无图（超限/缺失）不会进入（onZoom 只在有图的格上触发）
+      zoom && imgState && imgState[zoom.kind]
+        ? React.createElement(ImageLightbox, {
+            img: imgState[zoom.kind], kind: zoom.kind,
+            both: !!(imgState.old && imgState.new),
+            thumbRefs,
+            onSwitch: (kind) => setZoom({ kind }),
+            onClose: () => setZoom(null)
+          })
+        : null)
 }
 export { DiffDrawer }

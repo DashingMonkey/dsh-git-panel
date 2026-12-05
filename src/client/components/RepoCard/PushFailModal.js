@@ -7,6 +7,7 @@
 import React from 'react'
 import { tr, fmt } from '../../i18n.js'
 import { icon } from '../../icons.js'
+import { ModalShell } from '../MotionShells.js'
 
 // 弹窗里那个框要显示什么文本。规则：优先 git 自己的输出（Host 的 fail(...).detail →
 // 信封 error.details.detail → unwrapRpc 摊平成 res.detail）；没有原文时（无上游那条路径
@@ -28,8 +29,8 @@ function pushFailText(pushFail) {
 // 屏幕先要给出「失败、提交还在、有哪几条路」这个结论，而 git 原文要看就能看到。
 // ⚠ 遮罩点击的「无事发生」判定（busy 时不关窗）在 RepoCard 侧的 onAct('close') 实现。
 export function PushFailModal({ pushFail, busy, pushRetrying, onAct }) {
-  return React.createElement('div', { className: 'gp-modal-backdrop', onClick: (e) => { e.stopPropagation(); if (!busy) onAct('close') } },
-    React.createElement('div', { className: 'gp-modal gp-modal-sm', onClick: (e) => e.stopPropagation() },
+  return React.createElement(ModalShell, { cardClassName: 'gp-modal gp-modal-sm', onClose: () => onAct('close'), closeDisabled: !!busy }, (close) =>
+    React.createElement(React.Fragment, null,
       React.createElement('div', { className: 'gp-modal-head' }, icon('warning', 15), tr('pushFailTitle')),
       React.createElement('div', { className: 'gp-modal-body' },
         React.createElement('div', { className: 'gp-confirm-summary' }, fmt(tr('pushFailKept'), { b: pushFail.branch || '(?)' })),
@@ -50,5 +51,5 @@ export function PushFailModal({ pushFail, busy, pushRetrying, onAct }) {
         React.createElement('button', { className: 'gp-btn gp-btn-danger', disabled: !!busy || pushRetrying, onClick: () => onAct('undo') },
           busy === 'reset' ? React.createElement('span', { className: 'gp-spinner' }) : null,
           busy === 'reset' ? tr('pushFailUndoing') : tr('pushFailUndo')),
-        React.createElement('button', { className: 'gp-btn', disabled: !!busy, onClick: () => onAct('close') }, tr('close')))))
+        React.createElement('button', { className: 'gp-btn', disabled: !!busy, onClick: close }, tr('close')))))
 }

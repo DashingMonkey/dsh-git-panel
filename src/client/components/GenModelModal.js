@@ -6,6 +6,8 @@ import { tr, fmt } from '../i18n.js'
 import { pushToast } from '../store.js'
 import { icon } from '../icons.js'
 import { fmtTokens } from '../lib/util.js'
+import { animateStretchyPill, pillInsetFor } from '../lib/motion.js'
+import { ModalShell } from './MotionShells.js'
 // 生成模型配置弹窗：跟随会话默认 / 按 provider 分组选择模型 + 思考强度 + 生成用量开关。
 // 跟随会话时思考强度也随会话走（见下方 effort 区域的三态切换）。
 function GenModelModal({ onClose, onSaved }) {
@@ -62,10 +64,33 @@ function GenModelModal({ onClose, onSaved }) {
     finally { setSt((s) => ({ ...s, saving: false })) }
   }
 
-  const effortBtn = (val, label) => React.createElement('button', {
-    className: 'gp-btn gp-btn-sm ' + (st.effort === val ? 'gp-btn-primary' : ''),
-    onClick: () => setSt((s) => ({ ...s, effort: val }))
-  }, label)
+  const effortTrackRef = React.useRef(null)
+  const effortPillRef = React.useRef(null)
+  const effortBtnsRef = React.useRef({})
+  const prevEffortRef = React.useRef(undefined)
+
+  React.useLayoutEffect(() => {
+    const track = effortTrackRef.current
+    const pill = effortPillRef.current
+    if (!track || !pill || st.selected === null) { prevEffortRef.current = undefined; return }
+    const key = st.effort == null ? '__follow__' : st.effort
+    const toBtn = effortBtnsRef.current[key]
+    const prevKey = prevEffortRef.current
+    const fromBtn = prevKey !== undefined ? effortBtnsRef.current[prevKey] : null
+    prevEffortRef.current = key
+    if (!toBtn) return
+    if (!fromBtn) pill.style.clipPath = pillInsetFor(track, toBtn, 0, 5)
+    else animateStretchyPill(track, pill, fromBtn, toBtn, { radius: 5, duration: 265 })
+  }, [st.effort, st.selected])
+
+  const effortBtn = (val, label) => {
+    const key = val == null ? '__follow__' : val
+    return React.createElement('button', {
+      ref: (el) => { if (el) effortBtnsRef.current[key] = el; else delete effortBtnsRef.current[key] },
+      className: 'gp-btn gp-btn-sm ' + (st.effort === val ? 'gp-btn-primary' : ''),
+      onClick: () => setSt((s) => ({ ...s, effort: val }))
+    }, label)
+  }
 
   const listBody = st.loading ? React.createElement('div', { className: 'gp-empty' }, tr('loading')) :
     st.providers.length === 0 ? React.createElement('div', { className: 'gp-empty' }, tr('genModelEmpty')) :
@@ -77,19 +102,20 @@ function GenModelModal({ onClose, onSaved }) {
           React.createElement('div', { className: 'gp-genmodel-group-title' }, g.provider),
           g.models.map((m) => React.createElement('button', { key: m.id, className: 'gp-genmodel-item' + (st.selected && st.selected.provider === g.provider && st.selected.model === m.id ? ' gp-genmodel-selected' : ''), onClick: () => setSt((s) => ({ ...s, selected: { provider: g.provider, model: m.id } })) }, m.id)))))
 
-  return React.createElement('div', { className: 'gp-modal-backdrop', onClick: (e) => { e.stopPropagation(); if (!st.saving) onClose() } },
-    React.createElement('div', { className: 'gp-modal gp-modal-sm', onClick: (e) => e.stopPropagation() },
+  return React.createElement(ModalShell, { cardClassName: 'gp-modal gp-modal-sm', onClose, closeDisabled: st.saving, enableEsc: true }, (close) =>
+    React.createElement(React.Fragment, null,
       React.createElement('div', { className: 'gp-modal-head' }, icon('sparkles', 15), tr('genModelConfig')),
       React.createElement('div', { className: 'gp-modal-body' },
         listBody,
         React.createElement('div', { className: 'gp-genmodel-effort' },
           React.createElement('span', { className: 'gp-genmodel-effort-label' }, tr('genModelEffort')),
-          // 三态：跟随会话 → 展示会话实际思考强度（不可独立设）；选定模型 → 独立按钮组
+          // 三态：跟随会话 → 展示会话实际思考强度（不可独立设）；选定模型 → 共用拉伸胶囊分段器
           st.selected === null
             ? (st.sessionDefault && st.sessionDefault.reasoningEffort
               ? React.createElement('span', { className: 'gp-genmodel-effort-follow' }, fmt(tr('genModelEffortSession'), { e: st.sessionDefault.reasoningEffort === 'off' ? tr('genModelEffortOff') : st.sessionDefault.reasoningEffort === 'high' ? tr('genModelEffortHigh') : tr('genModelEffortMax') }))
               : React.createElement('span', { className: 'gp-genmodel-effort-follow' }, tr('genModelEffortSessionPlain')))
-            : React.createElement(React.Fragment, null,
+            : React.createElement('div', { ref: effortTrackRef, className: 'gp-effort-track' },
+                React.createElement('div', { ref: effortPillRef, className: 'gp-effort-pill', 'aria-hidden': true }),
                 effortBtn(null, tr('genModelEffortFollow')),
                 effortBtn('off', tr('genModelEffortOff')),
                 effortBtn('high', tr('genModelEffortHigh')),
@@ -104,7 +130,7 @@ function GenModelModal({ onClose, onSaved }) {
           React.createElement('button', { className: 'gp-btn gp-btn-sm' + (st.genUsage.enabled ? '' : ' gp-btn-primary'), disabled: !!st.usageSaving, onClick: () => toggleGenUsage(!st.genUsage.enabled) },
             st.usageSaving ? tr('gpUsageSaving') : (st.genUsage.enabled ? tr('gpUsageToggleOn') : tr('gpUsageToggleOff'))))),
       React.createElement('div', { className: 'gp-modal-foot' },
-        React.createElement('button', { className: 'gp-btn', onClick: onClose, disabled: st.saving }, tr('cancel')),
+        React.createElement('button', { className: 'gp-btn', onClick: close, disabled: st.saving }, tr('cancel')),
         React.createElement('button', { className: 'gp-btn gp-btn-primary', onClick: save, disabled: st.saving || st.loading }, st.saving ? tr('saving') : tr('save')))))
 }
 export { GenModelModal }

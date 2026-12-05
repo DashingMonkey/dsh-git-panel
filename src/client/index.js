@@ -40,6 +40,7 @@ import { initLocale, tr } from './i18n.js'
 import { store, resetStore, savePrefStr, savePrefBool, useStore } from './store.js'
 import { injectCss, PANEL_CSS } from './styles.js'
 import { icon } from './icons.js'
+import { installTriggerTracker } from './lib/motion.js'
 import { applyDockGeometry } from './components/dock.js'
 import { ToastLayer } from './components/ToastLayer.js'
 import { GitPanelMain } from './components/GitPanelMain.js'
@@ -214,6 +215,7 @@ export default function () {
       }
 
       const disposeCss = injectCss(PANEL_CSS)
+      const disposeTriggers = installTriggerTracker()
 
       slots.inject('shell.overlay', () => slots.register(
         { name: 'shell.overlay', id: 'git-panel-toasts', order: 50, label: () => tr('toastsLabel') },
@@ -312,6 +314,7 @@ export default function () {
       return () => {
         disposeLayoutAttr()
         if (disposeSelection) disposeSelection()
+        disposeTriggers()
         disposeCss()
         applyDockGeometry(false, 0, false)
         for (const d of nativeDisposers) { try { d() } catch (e) { /* 幂等 */ } }

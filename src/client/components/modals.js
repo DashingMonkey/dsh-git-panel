@@ -4,15 +4,16 @@ import { tr } from '../i18n.js'
 import { icon } from '../icons.js'
 import { store, savePrefStr, savePrefBool, useStore, pushToast } from '../store.js'
 import { openNativeTab, quietHideNativeTab, canUseNativePane } from '../nativePane.js'
+import { ModalShell } from './MotionShells.js'
 // 小型确认弹窗骨架（放弃更改 / Reset / Clean / 中止合并 共用）：warning 图标标题 +
 // 自定义 body + 取消/危险确认按钮；backdrop 点击关闭，Esc 分层由调用方处理
 function ConfirmModal({ title, body, okLabel, busy, onCancel, onOk }) {
-  return React.createElement('div', { className: 'gp-modal-backdrop', onClick: (e) => { e.stopPropagation(); onCancel() } },
-    React.createElement('div', { className: 'gp-modal gp-modal-sm', onClick: (e) => e.stopPropagation() },
+  return React.createElement(ModalShell, { cardClassName: 'gp-modal gp-modal-sm', onClose: onCancel }, (close) =>
+    React.createElement(React.Fragment, null,
       React.createElement('div', { className: 'gp-modal-head' }, icon('warning', 15), title),
       React.createElement('div', { className: 'gp-modal-body' }, body),
       React.createElement('div', { className: 'gp-modal-foot' },
-        React.createElement('button', { className: 'gp-btn', onClick: onCancel }, tr('cancel')),
+        React.createElement('button', { className: 'gp-btn', onClick: close }, tr('cancel')),
         React.createElement('button', { className: 'gp-btn gp-btn-danger', disabled: !!busy, onClick: onOk }, okLabel))))
 }
 
@@ -70,8 +71,8 @@ function LayoutSettingsModal({ onClose }) {
   },
     React.createElement('span', { className: 'gp-toggle-box', 'aria-hidden': true }, icon('checkLine', 14, 3)),
     React.createElement('span', { className: 'gp-toggle-label' }, tr(titleKey)))
-  return React.createElement('div', { className: 'gp-modal-backdrop', onClick: (e) => { e.stopPropagation(); onClose() } },
-    React.createElement('div', { className: 'gp-modal gp-modal-sm', onClick: (e) => e.stopPropagation() },
+  return React.createElement(ModalShell, { cardClassName: 'gp-modal gp-modal-sm', onClose, enableEsc: true },
+    React.createElement(React.Fragment, null,
       React.createElement('div', { className: 'gp-modal-head' }, icon('gear', 15), tr('panelSettings')),
       React.createElement('div', { className: 'gp-modal-body' },
         opt('dock', 'modeDock', 'modeDockDesc', 'modeDockBadge'),
