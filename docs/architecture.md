@@ -12,13 +12,25 @@
 
 传输层（`registerHttpChannel`）：Host 半体用 `ctx.effect(() => registerHttpChannel(...))`
 直接占用 `webServer` 的 `/git-panel` 前缀路由；浏览器信任围栏与会话 cookie 校验复用
-`ctx.get('connection').requestRejection(req)`；请求/响应信封与
+`ctx.get('connection')` 的围栏方法（见下方版本适配）；请求/响应信封与
 `dsh-client-connection` 的 `rpcFetchHandler` 一致
 （入 `{type:'client-request', rpcId, method, payload}`，出 `{type:'server-response', rpcId, result}`），
 因此 Client 侧 `ctx.connection.rpc.call('/git-panel', method, args)` 无需任何适配。
 
-围栏一律 **fail closed**：`connection` 服务或 `requestRejection` 不可用、以及围栏自身抛错
+围栏一律 **fail closed**：`connection` 服务不可用、围栏方法一个都不认识、以及围栏自身抛错
 三种情况都返回 403。DSH 内部 API 变更时若放行，`/git-panel` 会静默变成无鉴权端点。
+
+**围栏的版本适配**（`rejectionOf`）：
+
+| DSH | 可用方法 | 语义 |
+| --- | --- | --- |
+| 0.2.x | `connection.requestRejection(req)` | 来源 + 凭据一步判定，直接返回 401/403 或 `undefined` |
+| 0.3.x（含 0.3.0-rc.1 桌面版 44.11.5） | `connection.isTrustedRequest(facts)` | 只判来源（Host / Origin / `Sec-Fetch-Site`）；凭据由 `webServer` 按路由 `auth` 的默认值 `required` 在进 handler 前验完（与官方 `/api` 路由同一条 `webserver/authorize` 路径） |
+
+0.3.0 把 `requestRejection` 整体改名成 `isTrustedRequest`/`admit`，**不认得即 fail closed**
+的后果是面板全绿变全红：通道回 `403 forbidden`，UI 上每条 RPC 都报
+`transport failure for /git-panel/scan: HTTP 403`（2026-12 DSH 桌面版更新后即此症状）。
+
 
 相对参考实现（`rpcFetchHandler` + `bridge`）的有意差异（都写在 `registerHttpChannel` 头部注释里）：
 围栏**先行**于 method / content-type / 端点判断（未认证请求不该从 405/415/404 的差异里推断出端点存在）、
@@ -62,7 +74,7 @@ profile 与安装路径，因此代码层面零分叉——两者的差异全部
 | DSH 运行时 | npm 安装的 `@deepseek-ai/dsh` | 应用自带 `resources\app.asar\dsh`（版本随应用，独立于命令行版） |
 | Client 外壳 | `dsh-web-app` | `dsh-web-app`（**同一个 Web 外壳**，Electron 用 `dsh-app://` 承载并由 Host 注入 cookie） |
 | 插件面 | `dsh.client.platform: "web"` + `dsh.bundle.patch` | 同上（DSH 只认 `"web"` 这一个 platform 值，非 web 声明会被静默忽略） |
-| 可用服务 | `fs`/`subprocess`/`connection`/`webServer` | 同名服务齐备（`webServer.register({kind:'prefix'})`、`connection.requestRejection` 实测在 0.2.0-rc.2 一致） |
+| 可用服务 | `fs`/`subprocess`/`connection`/`webServer` | 同名服务齐备（`webServer.register({kind:'prefix'})` 直通；围栏方法 0.2.x 用 `connection.requestRejection`、0.3.x 用 `connection.isTrustedRequest`，见上文版本适配表） |
 | 数据目录 | `<profile>/git-panel/`（规则/缓存/审计） | 同左，但**位于 desktop profile 下**，与 web 那份互不相通 |
 | 规则目录迁移 | 无（`dshHome()` 一直指向 `$DSH_HOME/git-panel/rules`） | profile 化之前的老规则都在 `$DSH_HOME/git-panel/rules`（即 web 版那一份）；首次 `scan` 时按「只加不覆盖」导入本 profile（见下） |
 | 安装方式 | 复制式（写 `node_modules` + patch 行） | 组合包式（应用自带 CLI 登记 `link:` 依赖 + `dsh.profile.bundles`） |

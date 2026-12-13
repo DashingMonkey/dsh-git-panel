@@ -2228,8 +2228,9 @@ export default function () {
       // 因此这里直接占用 webServer 路由——这正是 connection 自身挂 /api 的做法
       // （dsh-client-connection 的 apply 在 ctx.inject(['webServer']) 里
       //   webCtx.effect(() => webCtx.webServer.register(route))），
-      // 浏览器信任围栏与签名会话 cookie 校验仍复用 connection 服务自己的
-      // requestRejection，语义与通用 RPC 通道完全一致。
+      // 浏览器信任围栏与签名会话 cookie 校验仍复用 connection 服务自己的围栏方法
+      // （0.2.x 的 requestRejection / 0.3.x 的 isTrustedRequest，见下方 rejectionOf），
+      // 语义与通用 RPC 通道完全一致。
       function registerHttpChannel(channel, handler) {
         // 请求/响应信封与 dsh-client-connection 的 rpcFetchHandler 保持一致：
         // 入 {type:'client-request', rpcId, method, payload}，出 {type:'server-response', rpcId, result}。
@@ -2264,9 +2265,32 @@ export default function () {
         // 真正的风险是 DSH 内部 API 变更（本插件的通信层正是被 dsh-client-connection
         // 的一次变更逼着重写的）：那时若放行，/git-panel 会静默变成无鉴权端点，
         // 而这种降级不会有任何报错。宁可面板暂时用不了，也不能悄悄失去围栏。
+        //
+        // 版本适配（2026-12，DSH 0.3.0-rc.1）：连接库把这一步改名了。
+        //   - 0.2.x：connection.requestRejection(req) 一步给出「来源 + 凭据」结论；
+        //   - 0.3.x：只剩 isTrustedRequest(facts)（只判来源：Host/Origin/Sec-Fetch-Site）。
+        //     凭据不必在这里再验一次：webServer 按路由 auth 的默认值 required 已经在
+        //     进本 handler 之前通过了 connection 的 webserver/authorize，与官方 /api
+        //     路由同一条路径（见 dsh-host-webserver 的 authPolicy/authorize）。
+        //     旧版没有 isTrustedRequest 时仍走原分支，两个都不认识才 fail closed。
+        // facts 的字段形状对齐 WebAuthRequest：isTrustedRequest 只读 headers，
+        // 其余字段留给同签名的 admit() 语义，避免以后又被换名卡住。
+        const fenceFactsOf = (req) => ({
+          headers: req.headers,
+          method: req.method,
+          url: new URL(req.url || '/', 'http://localhost'),
+          transport: 'http',
+          socket: req.socket
+        })
         const rejectionOf = (req) => {
-          if (!connection || typeof connection.requestRejection !== 'function') return 403
-          try { return connection.requestRejection(req) } catch (e) { return 403 }
+          if (!connection) return 403
+          try {
+            if (typeof connection.requestRejection === 'function') return connection.requestRejection(req)
+            if (typeof connection.isTrustedRequest === 'function') {
+              return connection.isTrustedRequest(fenceFactsOf(req)) ? undefined : 403
+            }
+            return 403
+          } catch (e) { return 403 }
         }
         return webServer.register({
           kind: 'prefix',

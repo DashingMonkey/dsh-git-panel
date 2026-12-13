@@ -14,7 +14,8 @@
 Client 源码为 `src/client/` 多模块，经 esbuild 打包成单文件，react 由宿主模块表提供）。
 Host↔Client 经 `/git-panel` HTTP RPC 通道通信：Host 半体直接占用 `webServer` 的
 `/git-panel` 前缀路由（见 `src/host.js` 的 `registerHttpChannel`），浏览器信任围栏与会话
-cookie 校验复用 `connection.requestRejection`，Client 侧仍走
+cookie 校验复用 `connection` 的围栏方法（0.2.x 为 `requestRejection`，0.3.x 为
+`isTrustedRequest`，见 `docs/architecture.md` 的版本适配表），Client 侧仍走
 `ctx.connection.rpc.call('/git-panel', method, args)`（信封一致，无需适配）。
 
 包声明了 `dsh.bundle.patch`（组合包），因此同时支持官方 `dsh plugin` 机制与
