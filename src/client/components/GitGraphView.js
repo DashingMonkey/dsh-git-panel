@@ -5,7 +5,7 @@ import { tr, fmt } from '../i18n.js'
 import { getTimer } from '../runtime.js'
 import { pushToast, savePrefBool, store, useStore } from '../store.js'
 import { icon } from '../icons.js'
-import { computeGraph, laneColor, parseRefs } from '../lib/graph.js'
+import { computeGraph, buildGraphRowPrimitives, getGraphWidth, parseRefs } from '../lib/graph.js'
 import { glyphOf, splitPath } from '../lib/util.js'
 import {
   MOTION_EASE,
@@ -445,16 +445,11 @@ function GitGraphView({ repo, onOpenDiff, diffSel }) {
   }
 
   const maxLane = graph.maxLane
-  // 左缘留白 8px：保证 lane 0 的 HEAD 外环（含描边）完整落在视口内不被截断
-  const X = (l) => 8 + l * 14
-  const W = 8 + (maxLane + 1) * 14 + 6
-  const MID = ROWH / 2
+  const W = getGraphWidth(maxLane)
   const rows = []
   for (let i = win.first; i < win.last && i < state.entries.length; i++) {
     const e = state.entries[i]
-    const lane = graph.rowLane[i]
-    const merges = graph.rowMerge[i] || []
-    const active = graph.rowActive[i] || []
+    const grow = graph.rows[i]
     const isHead = /(^|,\s*)HEAD( -> |,|$)/.test(e.refs || '')
     const isOpen = i === expandedIdx
     const ae = accMap.get(e.hash)
@@ -472,32 +467,15 @@ function GitGraphView({ repo, onOpenDiff, diffSel }) {
         filesStyle = { opacity: Math.max(0, Math.min(1, (frameP - 0.25) / 0.65)).toFixed(3) }
       }
     }
-    const els = []
-    const skipVert = new Set()
-    // 分支/合并连线：平滑 S 形贝塞尔曲线，在行的上/下边缘与竖线无缝衔接；
-    // 展开行的下缘端点按 renderH 延伸，配合行外层 clip-path 裁切，动效全程不断线
-    for (const m of merges) {
-      const x1 = X(m), x2 = X(lane)
-      if (graph.laneLast[m] === i) {
-        // 该 lane 在本行汇入提交节点：从行顶弯入节点
-        skipVert.add(m)
-        els.push(React.createElement('path', { key: 'm' + m, d: 'M ' + x1 + ' -1 C ' + x1 + ' ' + (MID - 7) + ' ' + x2 + ' ' + (MID - 7) + ' ' + x2 + ' ' + MID, fill: 'none', stroke: laneColor(m), strokeWidth: 1.5, strokeLinecap: 'round' }))
-      } else {
-        // 从提交节点分出新 lane / 并入途经 lane：从节点弯向行底
-        if (graph.laneSince[m] === i) skipVert.add(m)
-        els.push(React.createElement('path', { key: 'm' + m, d: 'M ' + x2 + ' ' + MID + ' C ' + x2 + ' ' + (MID + 7) + ' ' + x1 + ' ' + (MID + 7) + ' ' + x1 + ' ' + (renderH + 1), fill: 'none', stroke: laneColor(m), strokeWidth: 1.5, strokeLinecap: 'round' }))
-      }
-    }
-    // 垂直 lane 线：贯穿整行；根提交的 lane 止于节点；已由曲线接管的 lane 不再画竖线
-    for (const l of active) {
-      if (skipVert.has(l)) continue
-      const y2 = l === lane && (e.parents || []).length === 0 ? MID : renderH + 1
-      els.push(React.createElement('line', { key: 'v' + l, x1: X(l), y1: -1, x2: X(l), y2, stroke: laneColor(l), strokeWidth: 1.5, strokeLinecap: 'round' }))
-    }
+    // VS Code 泳道圆角折线轨道 + Collate 展开行首行弯曲/底部竖直延展（见 graph.js）
+    const geom = buildGraphRowPrimitives(grow, ROWH, renderH)
+    const els = geom.items.map((it) => it.kind === 'line'
+      ? React.createElement('line', { key: it.key, x1: it.x1, y1: it.y1, x2: it.x2, y2: it.y2, stroke: it.color, strokeWidth: 1.5, strokeLinecap: 'round' })
+      : React.createElement('path', { key: it.key, d: it.d, fill: 'none', stroke: it.color, strokeWidth: 1.5, strokeLinecap: 'round' }))
     // 提交节点：以背景色描边镂空穿过节点的连线
-    els.push(React.createElement('circle', { key: 'd', cx: X(lane), cy: MID, r: 4, fill: laneColor(lane), stroke: 'var(--dsw-alias-bg-layer-1)', strokeWidth: 2 }))
+    els.push(React.createElement('circle', { key: 'd', cx: geom.cx, cy: geom.cy, r: 4, fill: geom.color, stroke: 'var(--dsw-alias-bg-layer-1)', strokeWidth: 2 }))
     // HEAD 外环：紧贴内球的细空心环，外缘 5.9+0.7=6.6 < 左缘 8px
-    if (isHead) els.push(React.createElement('circle', { key: 'h', cx: X(lane), cy: MID, r: 5.9, fill: 'none', stroke: laneColor(lane), strokeWidth: 1.4 }))
+    if (isHead) els.push(React.createElement('circle', { key: 'h', cx: geom.cx, cy: geom.cy, r: 5.9, fill: 'none', stroke: geom.color, strokeWidth: 1.4 }))
     // 行内只展示一个主要分支标签（当前分支高亮），远程分支等完整 refs 放入悬浮详情
     const refs = parseRefs(e.refs)
     const refEls = []
